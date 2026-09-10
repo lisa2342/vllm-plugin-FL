@@ -13,6 +13,36 @@ logger = logging.getLogger(__name__)
 _patches_applied = False
 
 
+def patch_flaggems_attention_config() -> None:
+    """Install the validated Hygon FlagGems varlen-attention config.
+
+    FlagGems reads ``mha_block_16`` from its mutable runtime heuristic map
+    immediately before launch. Updating that map here keeps the hardware
+    workaround in the Hygon plugin instead of patching the FlagGems checkout.
+    """
+    try:
+        import flag_gems
+        from flag_gems import runtime
+    except ImportError:
+        logger.debug("FlagGems is unavailable; skipping Hygon attention config")
+        return
+
+    if getattr(flag_gems, "vendor_name", "").lower() != "hygon":
+        return
+
+    config = runtime.get_heuristic_config("mha_block_16")
+    if config is None:
+        logger.warning("FlagGems has no mha_block_16 heuristic config")
+        return
+
+    config["BLOCK_N"] = lambda _args: 32
+    config["num_stages"] = lambda _args: 3
+    logger.info(
+        "Applied Hygon FlagGems attention config: "
+        "mha_block_16 BLOCK_N=32, num_stages=3"
+    )
+
+
 def _ensure_vit_flash_attn_func():
     """Install the ViT FlashAttention callable in the current Hygon worker."""
     import vllm.v1.attention.backends.fa_utils as fa_utils
@@ -164,12 +194,14 @@ def apply_hygon_patches() -> None:
     if not HygonBackend().is_available():
         return
 
+    patch_flaggems_attention_config()
     patch_mm_encoder_attention()
     patch_empty_moe()
     _patches_applied = True
 
 
 __all__ = [
+    "patch_flaggems_attention_config",
     "patch_empty_moe",
     "apply_hygon_moe_patches",
     "apply_hygon_patches",
