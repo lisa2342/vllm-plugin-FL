@@ -152,11 +152,14 @@ def register_model():
     register_quant_linear()
     register_router()
 
-    from vllm_fl.dispatch.backends.vendor.hygon.patch import (
-        apply_hygon_moe_patches,
-    )
+    from vllm.platforms import current_platform
 
-    apply_hygon_moe_patches()
+    if getattr(current_platform, "vendor_name", "").lower() == "hygon":
+        from vllm_fl.dispatch.backends.vendor.hygon.patch import (
+            apply_hygon_model_construction_patches,
+        )
+
+        apply_hygon_model_construction_patches()
 
     # Register GLM-5 (GlmMoeDsa) — config not yet upstream
     try:
