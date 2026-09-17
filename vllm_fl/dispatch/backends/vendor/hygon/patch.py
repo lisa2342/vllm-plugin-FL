@@ -16,6 +16,7 @@ _patches_applied = False
 _HYGON_FLAGGEMS_DECODE_BACKEND_ENV = "VLLM_FL_FLAGGEMS_DECODE_BACKEND"
 _HYGON_FLAGGEMS_MIXED_ATTENTION_ENV = "VLLM_FL_FLAGGEMS_MIXED_ATTENTION"
 _HYGON_FLAGGEMS_ROUTE_DIAGNOSTICS_ENV = "VLLM_FL_FLAGGEMS_ROUTE_DIAGNOSTICS"
+_HYGON_FLAGGEMS_NATIVE_PAGE_STRIDE_ENV = "VLLM_FL_FLAGGEMS_NATIVE_PAGE_STRIDE"
 _TRITON_MIN_LAUNCH_GRID_SIZE_2D = 128
 _TRITON_NUM_PAR_SOFTMAX_SEGMENTS = 16
 
@@ -84,6 +85,19 @@ def _use_hygon_mixed_attention() -> bool:
     )
 
 
+def _use_hygon_native_page_stride() -> bool:
+    value = os.environ.get(_HYGON_FLAGGEMS_NATIVE_PAGE_STRIDE_ENV, "0")
+    value = value.strip().lower()
+    if value in {"0", "false", "off", "no"}:
+        return False
+    if value in {"1", "true", "on", "yes"}:
+        return True
+    raise ValueError(
+        f"Invalid {_HYGON_FLAGGEMS_NATIVE_PAGE_STRIDE_ENV}={value!r}; "
+        "expected 0/1"
+    )
+
+
 def _hygon_route_diagnostics_enabled() -> bool:
     return os.environ.get(_HYGON_FLAGGEMS_ROUTE_DIAGNOSTICS_ENV, "0").lower() in {
         "1",
@@ -144,6 +158,7 @@ def patch_flaggems_hybrid_attention() -> None:
 
     triton_decode_enabled, mode = _use_hygon_triton_decode()
     mixed_enabled = _use_hygon_mixed_attention()
+    native_page_stride = _use_hygon_native_page_stride()
     if not triton_decode_enabled:
         logger.info(
             "Hygon AttentionFL decode kernel policy: flaggems "
@@ -158,6 +173,13 @@ def patch_flaggems_hybrid_attention() -> None:
     kv_layout_diagnostics_logged = False
     block_stride_adjustment_logged = False
 
+    if native_page_stride:
+        logger.info(
+            "Hygon FlagGems native page-stride addressing enabled "
+            "(%s=1); using the unmodified block table",
+            _HYGON_FLAGGEMS_NATIVE_PAGE_STRIDE_ENV,
+        )
+
     def flaggems_block_table(kv_cache, attn_metadata):
         """Adjust a private page table for Hygon's flattened KV loader."""
         nonlocal block_stride_adjustment_logged
@@ -166,6 +188,8 @@ def patch_flaggems_hybrid_attention() -> None:
             return None
         block_table = attn_metadata.block_table
         if block_table is None or block_table.numel() == 0:
+            return block_table
+        if native_page_stride:
             return block_table
 
         key_cache, _ = kv_cache.unbind(0)
