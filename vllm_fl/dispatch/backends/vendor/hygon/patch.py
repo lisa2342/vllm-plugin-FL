@@ -170,7 +170,6 @@ def patch_flaggems_hybrid_attention() -> None:
     original_builder_init = AttentionFLMetadataBuilder.__init__
     original_build = AttentionFLMetadataBuilder.build
     original_forward = AttentionFLImpl.forward
-    kv_layout_diagnostics_logged = False
     block_stride_adjustment_logged = False
 
     if native_page_stride:
@@ -251,192 +250,6 @@ def patch_flaggems_hybrid_attention() -> None:
             cached_metadata = replace(attn_metadata, block_table=block_table)
             attn_metadata._fl_hygon_flaggems_metadata = cached_metadata
         return cached_metadata
-
-    def make_prefill_triton_reference(
-        self,
-        layer,
-        query,
-        key,
-        value,
-        kv_cache,
-        attn_metadata,
-        output,
-    ):
-        """Capture inputs and run Triton before FlagGems can mutate state."""
-        if (
-            not _hygon_route_diagnostics_enabled()
-            or output is None
-            or attn_metadata is None
-            or attn_metadata.num_actual_tokens > 128
-            or attn_metadata.max_query_len <= 1
-            or attn_metadata.use_cascade
-            or self.dcp_world_size != 1
-            or not isinstance(attn_metadata.causal, bool)
-            or not attn_metadata.causal
-        ):
-            return None
-
-        from vllm.v1.attention.ops.triton_unified_attention import (
-            unified_attention,
-        )
-
-        import numpy as np
-
-        num_actual_tokens = attn_metadata.num_actual_tokens
-        query_host = query[:num_actual_tokens].detach().float().cpu().numpy()
-        key_host = key[:num_actual_tokens].detach().float().cpu().numpy()
-        value_host = value[:num_actual_tokens].detach().float().cpu().numpy()
-        input_finite = (
-            bool(np.isfinite(query_host).all()),
-            bool(np.isfinite(key_host).all()),
-            bool(np.isfinite(value_host).all()),
-        )
-        input_max_abs = (
-            float(np.abs(query_host).max()),
-            float(np.abs(key_host).max()),
-            float(np.abs(value_host).max()),
-        )
-        key_cache, value_cache = kv_cache.unbind(0)
-
-        cache_stats = None
-        num_reqs = attn_metadata.query_start_loc.shape[0] - 1
-        if num_reqs == 1:
-            seq_len = int(attn_metadata.seq_lens[0].item())
-            block_size = key_cache.shape[1]
-            num_blocks = (seq_len + block_size - 1) // block_size
-            block_ids = attn_metadata.block_table[0, :num_blocks].tolist()
-            cached_key_host = np.concatenate(
-                [
-                    key_cache[block_id].detach().float().cpu().numpy()
-                    for block_id in block_ids
-                ],
-                axis=0,
-            )[:seq_len]
-            cached_value_host = np.concatenate(
-                [
-                    value_cache[block_id].detach().float().cpu().numpy()
-                    for block_id in block_ids
-                ],
-                axis=0,
-            )[:seq_len]
-            key_denominator = max(float(np.linalg.norm(key_host)), 1e-12)
-            value_denominator = max(float(np.linalg.norm(value_host)), 1e-12)
-            cache_stats = {
-                "key_finite": bool(np.isfinite(cached_key_host).all()),
-                "value_finite": bool(np.isfinite(cached_value_host).all()),
-                "key_relative_l2": float(
-                    np.linalg.norm(cached_key_host - key_host) / key_denominator
-                ),
-                "value_relative_l2": float(
-                    np.linalg.norm(cached_value_host - value_host)
-                    / value_denominator
-                ),
-            }
-
-        triton_output = torch.empty_like(output[:num_actual_tokens])
-        descale_shape = (
-            attn_metadata.query_start_loc.shape[0] - 1,
-            self.num_kv_heads,
-        )
-        unified_attention(
-            q=query[:num_actual_tokens],
-            k=key_cache,
-            v=value_cache,
-            out=triton_output,
-            cu_seqlens_q=attn_metadata.query_start_loc,
-            max_seqlen_q=attn_metadata.max_query_len,
-            seqused_k=attn_metadata.seq_lens,
-            max_seqlen_k=attn_metadata.max_seq_len,
-            softmax_scale=self.scale,
-            causal=True,
-            alibi_slopes=self.alibi_slopes,
-            window_size=self.sliding_window,
-            block_table=attn_metadata.block_table,
-            softcap=self.logits_soft_cap,
-            q_descale=None,
-            k_descale=layer._k_scale.expand(descale_shape),
-            v_descale=layer._v_scale.expand(descale_shape),
-            kv_quant_mode=KVQuantMode.NONE,
-        )
-        return triton_output, input_finite, input_max_abs, cache_stats
-
-    def diagnose_prefill_against_triton(
-        self,
-        layer,
-        kv_cache,
-        attn_metadata,
-        output,
-        reference,
-    ) -> None:
-        """Compare FlagGems with a Triton result captured before its launch."""
-        if reference is None:
-            return
-
-        triton_output, input_finite, input_max_abs, cache_stats = reference
-        num_actual_tokens = attn_metadata.num_actual_tokens
-
-        # FlagGems replaces torch.isfinite globally on Hygon, and its current
-        # pointwise implementation cannot compile this diagnostic operation.
-        # Copy these small (<=128-token) diagnostic tensors to the host and
-        # perform statistics with NumPy so diagnostics cannot kill the engine.
-        import numpy as np
-
-        fg_output_host = output[:num_actual_tokens].detach().float().cpu().numpy()
-        triton_output_host = triton_output.detach().float().cpu().numpy()
-        fg_finite = bool(np.isfinite(fg_output_host).all())
-        triton_finite = bool(np.isfinite(triton_output_host).all())
-        delta = np.nan_to_num(fg_output_host - triton_output_host)
-        denominator = max(float(np.linalg.norm(triton_output_host)), 1e-12)
-        relative_l2 = float(np.linalg.norm(delta) / denominator)
-        max_abs = float(np.abs(delta).max())
-
-        if not getattr(attn_metadata, "_fl_hygon_prefill_metadata_logged", False):
-            raw_table = attn_metadata.block_table
-            raw_slots = attn_metadata.slot_mapping[:num_actual_tokens]
-            logger.info(
-                "Hygon prefill metadata: requests=%d actual_tokens=%d "
-                "max_query_len=%d max_seq_len=%d block_table_shape=%s "
-                "block_table_first=%s slot_first=%s slot_last=%s",
-                attn_metadata.query_start_loc.shape[0] - 1,
-                num_actual_tokens,
-                attn_metadata.max_query_len,
-                attn_metadata.max_seq_len,
-                tuple(raw_table.shape),
-                raw_table[0, : min(8, raw_table.shape[1])].tolist(),
-                raw_slots[: min(8, raw_slots.numel())].tolist(),
-                raw_slots[-min(8, raw_slots.numel()) :].tolist(),
-            )
-            attn_metadata._fl_hygon_prefill_metadata_logged = True
-
-        log = logger.warning if (not fg_finite or relative_l2 > 0.02) else logger.info
-        log(
-            "Hygon short-prefill compare: layer=%s q_finite=%s "
-            "k_finite=%s v_finite=%s fg_finite=%s triton_finite=%s "
-            "max_abs=%.6g relative_l2=%.6g",
-            getattr(layer, "layer_name", "unknown"),
-            input_finite[0],
-            input_finite[1],
-            input_finite[2],
-            fg_finite,
-            triton_finite,
-            max_abs,
-            relative_l2,
-        )
-        if cache_stats is not None:
-            log(
-                "Hygon short-prefill inputs: layer=%s q_max=%.6g "
-                "k_max=%.6g v_max=%.6g cache_k_finite=%s "
-                "cache_v_finite=%s cache_k_relative_l2=%.6g "
-                "cache_v_relative_l2=%.6g",
-                getattr(layer, "layer_name", "unknown"),
-                input_max_abs[0],
-                input_max_abs[1],
-                input_max_abs[2],
-                cache_stats["key_finite"],
-                cache_stats["value_finite"],
-                cache_stats["key_relative_l2"],
-                cache_stats["value_relative_l2"],
-            )
 
     @functools.wraps(original_builder_init)
     def builder_init(self, kv_cache_spec, layer_names, vllm_config, device):
@@ -636,27 +449,6 @@ def patch_flaggems_hybrid_attention() -> None:
         output_scale=None,
         output_block_scale=None,
     ):
-        nonlocal kv_layout_diagnostics_logged
-        if (
-            _hygon_route_diagnostics_enabled()
-            and not kv_layout_diagnostics_logged
-            and attn_metadata is not None
-        ):
-            key_cache, value_cache = kv_cache.unbind(0)
-            logger.info(
-                "Hygon attention tensors: query_shape=%s query_stride=%s "
-                "key_cache_shape=%s key_cache_stride=%s "
-                "value_cache_stride=%s output_shape=%s output_stride=%s",
-                tuple(query.shape),
-                tuple(query.stride()),
-                tuple(key_cache.shape),
-                tuple(key_cache.stride()),
-                tuple(value_cache.stride()),
-                tuple(output.shape) if output is not None else None,
-                tuple(output.stride()) if output is not None else None,
-            )
-            kv_layout_diagnostics_logged = True
-
         if getattr(attn_metadata, "_fl_hygon_use_mixed_attention", False):
             return forward_mixed(
                 self,
@@ -677,19 +469,7 @@ def patch_flaggems_hybrid_attention() -> None:
             False,
         ):
             fg_metadata = flaggems_metadata(kv_cache, attn_metadata)
-            triton_reference = None
-            if output_scale is None and output_block_scale is None:
-                triton_reference = make_prefill_triton_reference(
-                    self,
-                    layer,
-                    query,
-                    key,
-                    value,
-                    kv_cache,
-                    attn_metadata,
-                    output,
-                )
-            result = original_forward(
+            return original_forward(
                 self,
                 layer,
                 query,
@@ -701,16 +481,6 @@ def patch_flaggems_hybrid_attention() -> None:
                 output_scale,
                 output_block_scale,
             )
-            if output_scale is None and output_block_scale is None:
-                diagnose_prefill_against_triton(
-                    self,
-                    layer,
-                    kv_cache,
-                    attn_metadata,
-                    output,
-                    triton_reference,
-                )
-            return result
 
         if output is None:
             raise ValueError("Output tensor must be provided")
